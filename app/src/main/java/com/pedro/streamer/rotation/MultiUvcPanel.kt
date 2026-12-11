@@ -65,13 +65,13 @@ class MultiUvcPanel(private val panel: View) : MultiCameraUvcSource.Listener {
     private val placeholder: View = root.findViewById(R.id.multi_uvc_placeholder)
     private val placeholderText: TextView = root.findViewById(R.id.multi_uvc_placeholder_text)
     private val statusDot: View = root.findViewById(R.id.multi_uvc_status_dot)
+    private val label: TextView = root.findViewById(R.id.multi_uvc_label)
     private val selectedBorder: View = root.findViewById(R.id.multi_uvc_selected_border)
     private val textureView = TextureView(context)
     private var surface: Surface? = null
 
     init {
-      root.findViewById<TextView>(R.id.multi_uvc_label).text =
-        context.getString(R.string.multi_uvc_cam_label, index + 1)
+      label.text = context.getString(R.string.multi_uvc_cam_label, index + 1)
       container.addView(textureView, FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER))
       textureView.surfaceTextureListener = this
@@ -104,9 +104,14 @@ class MultiUvcPanel(private val panel: View) : MultiCameraUvcSource.Listener {
       val warning = camera.state == CameraState.NO_BANDWIDTH || camera.state == CameraState.NO_PICTURE
       placeholderText.setTextColor(ContextCompat.getColor(context,
         if (warning) R.color.multi_uvc_status_busy else R.color.multi_uvc_text_secondary))
-      setDotColor(when (camera.state) {
-        CameraState.EMPTY -> R.color.multi_uvc_status_idle
-        CameraState.LIVE -> R.color.multi_uvc_status_live
+      label.text = context.getString(
+        if (camera.recording) R.string.multi_uvc_cam_label_recording else R.string.multi_uvc_cam_label,
+        index + 1
+      )
+      setDotColor(when {
+        camera.recording -> R.color.multi_uvc_status_recording
+        camera.state == CameraState.EMPTY -> R.color.multi_uvc_status_idle
+        camera.state == CameraState.LIVE -> R.color.multi_uvc_status_live
         else -> R.color.multi_uvc_status_busy
       })
       fitAspectRatio(camera.width, camera.height)

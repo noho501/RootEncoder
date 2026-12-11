@@ -1,6 +1,6 @@
 [versions]
 #plugins versions
-agp = "9.0.0"
+agp = "9.2.1"
 kotlin = "2.3.21"
 dokka = "2.2.0"
 

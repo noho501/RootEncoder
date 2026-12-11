@@ -14,4 +14,5 @@
   <color name="multi_uvc_status_busy">#FFFFB300</color>
   <color name="multi_uvc_status_live">#FF4CAF50</color>
   <color name="multi_uvc_selected">#FFE74C3C</color>
+  <color name="multi_uvc_status_recording">#FFFF1744</color>
 </resources>

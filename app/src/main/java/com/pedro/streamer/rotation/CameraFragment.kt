@@ -1,6 +1,7 @@
 package com.pedro.streamer.rotation
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.os.Bundle
 import android.util.Log
 import android.view.LayoutInflater
@@ -22,6 +23,7 @@ import com.pedro.encoder.input.sources.video.Camera1Source
 import com.pedro.encoder.input.sources.video.Camera2Source
 import com.pedro.extrasources.CameraXSource
 import com.pedro.extrasources.MultiCameraUvcSource
+import com.pedro.extrasources.MultiCameraUvcSource.RecordEvent
 import com.pedro.library.base.recording.RecordController
 import com.pedro.library.generic.GenericStream
 import com.pedro.library.util.BitrateAdapter
@@ -50,6 +52,7 @@ class CameraFragment : Fragment(), ConnectChecker {
     }
     private lateinit var surfaceView: SurfaceView
     private lateinit var bStartStop: ImageView
+    private lateinit var bRecord: ImageView
     private lateinit var txtBitrate: TextView
     private var multiUvcPanel: MultiUvcPanel? = null
     private var multiUvcSource: MultiCameraUvcSource? = null
@@ -78,7 +81,7 @@ class CameraFragment : Fragment(), ConnectChecker {
     ): View? {
         val view = inflater.inflate(R.layout.fragment_camera, container, false)
         bStartStop = view.findViewById(R.id.b_start_stop)
-        val bRecord = view.findViewById<ImageView>(R.id.b_record)
+        bRecord = view.findViewById(R.id.b_record)
         val bSwitchCamera = view.findViewById<ImageView>(R.id.switch_camera)
         val etUrl = view.findViewById<EditText>(R.id.et_rtp_url)
 
@@ -142,7 +145,10 @@ class CameraFragment : Fragment(), ConnectChecker {
             }
         }
         bRecord.setOnClickListener {
-            if (!genericStream.isRecording) {
+            val uvcSource = genericStream.videoSource as? MultiCameraUvcSource
+            if (uvcSource != null && !genericStream.isRecording) {
+                toggleMultiUvcRecording(uvcSource)
+            } else if (!genericStream.isRecording) {
                 val folder = PathUtils.getRecordPath()
                 if (!folder.exists()) folder.mkdir()
                 val sdf = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
@@ -219,7 +225,58 @@ class CameraFragment : Fragment(), ConnectChecker {
     /** Shows the Multi UVC panel for [source], or hides it when the UVC source is not used (null). */
     fun attachMultiUvcSource(source: MultiCameraUvcSource?) {
         multiUvcSource = source
+        source?.recordListener = MultiUvcRecordListener(source, requireContext().applicationContext)
         multiUvcPanel?.attach(source)
+        // a replaced source stops its recording, which no longer shows on the button
+        if (::bRecord.isInitialized && !genericStream.isRecording) {
+            bRecord.setImageResource(R.drawable.record_icon)
+        }
+    }
+
+    /** With the UVC source, the record button records every UVC camera into its own file. */
+    private fun toggleMultiUvcRecording(source: MultiCameraUvcSource) {
+        if (source.isRecording()) {
+            source.stopRecording()
+        } else {
+            source.startRecording(PathUtils.getRecordPath())
+        }
+    }
+
+    private inner class MultiUvcRecordListener(
+        private val source: MultiCameraUvcSource,
+        private val appContext: Context
+    ) : MultiCameraUvcSource.RecordListener {
+
+        override fun onRecordEvent(event: RecordEvent) {
+            when (event) {
+                RecordEvent.NO_CAMERA -> showMessage(R.string.multi_uvc_record_no_camera)
+                RecordEvent.NO_PICTURE -> showMessage(R.string.multi_uvc_record_no_picture)
+                RecordEvent.STARTED -> showRecordButton(R.drawable.stop_icon)
+                RecordEvent.STOPPED -> showRecordButton(R.drawable.record_icon)
+                RecordEvent.NO_CAMERA_LEFT -> {
+                    showRecordButton(R.drawable.record_icon)
+                    showMessage(R.string.multi_uvc_record_no_camera_left)
+                }
+            }
+        }
+
+        private fun showMessage(stringRes: Int) {
+            appContext.toast(appContext.getString(stringRes))
+        }
+
+        private fun showRecordButton(iconRes: Int) {
+            // a replaced source still reports its files, but the button is no longer its own
+            if (source !== multiUvcSource || genericStream.isRecording || !::bRecord.isInitialized) return
+            bRecord.setImageResource(iconRes)
+        }
+
+        override fun onVideoSaved(index: Int, path: String) {
+            PathUtils.updateGallery(appContext, path)
+        }
+
+        override fun onRecordError(index: Int, message: String) {
+            appContext.toast(appContext.getString(R.string.multi_uvc_record_failed, index + 1, message))
+        }
     }
 
     fun setOrientationMode(isVertical: Boolean) {

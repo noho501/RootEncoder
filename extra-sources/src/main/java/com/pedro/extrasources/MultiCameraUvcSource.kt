@@ -27,12 +27,16 @@ import android.view.Surface
 import com.herohan.uvcapp.CameraException
 import com.herohan.uvcapp.CameraHelper
 import com.herohan.uvcapp.ICameraHelper
+import com.herohan.uvcapp.VideoCapture
 import com.pedro.encoder.input.sources.OrientationConfig
 import com.pedro.encoder.input.sources.OrientationForced
 import com.pedro.encoder.input.sources.video.VideoSource
 import com.serenegiant.usb.Size
 import com.serenegiant.usb.UVCCamera
 import com.serenegiant.usb.UVCParam
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -49,6 +53,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
  *
  * Every open camera keeps drawing into its own input of a [UvcStreamMixer], which copies the
  * selected input to the stream, so switching the streamed camera is immediate.
+ *
+ * [startRecording] records every camera into its own file, apart from the stream.
  *
  * All methods must be called on the main thread, [listener] is called on the main thread.
  */
@@ -71,6 +77,7 @@ class MultiCameraUvcSource : VideoSource() {
    * false when the camera sends no frames at all
    * @param tryingWidth / tryingHeight lower resolution being tried for a camera whose frames did not
    * decode, 0 otherwise
+   * @param recording true while the camera records its file
    */
   data class CameraInfo(
     val index: Int,
@@ -79,12 +86,36 @@ class MultiCameraUvcSource : VideoSource() {
     val height: Int,
     val receivesFrames: Boolean,
     val tryingWidth: Int,
-    val tryingHeight: Int
+    val tryingHeight: Int,
+    val recording: Boolean
   )
 
   interface Listener {
     /** Called whenever a camera changes state, or the streamed camera changes. */
     fun onCamerasChanged(cameras: List<CameraInfo>, selectedIndex: Int, deviceCount: Int)
+  }
+
+  /** Every situation of the recording, see [startRecording]. */
+  enum class RecordEvent {
+    /** Recording asked without a camera plugged in: nothing is recorded */
+    NO_CAMERA,
+    /** Recording asked while no camera shows a picture: nothing is recorded */
+    NO_PICTURE,
+    /** Recording started, one file per camera that shows a picture */
+    STARTED,
+    /** Recording stopped by [stopRecording], or because the source stopped */
+    STOPPED,
+    /** Recording ended by itself: the last camera recording was unplugged or failed */
+    NO_CAMERA_LEFT
+  }
+
+  /** Recording of one file per camera, see [startRecording]. */
+  interface RecordListener {
+    fun onRecordEvent(event: RecordEvent)
+    /** The file of the camera at [index] is complete. */
+    fun onVideoSaved(index: Int, path: String)
+    /** The file of the camera at [index] could not be recorded. */
+    fun onRecordError(index: Int, message: String)
   }
 
   companion object {
@@ -103,12 +134,48 @@ class MultiCameraUvcSource : VideoSource() {
     // stream size used when the source is started before the encoder size is known
     private const val DEFAULT_WIDTH = 1280
     private const val DEFAULT_HEIGHT = 720
+    // sound of the recorded files, from the phone microphone
+    private const val RECORD_AUDIO_SAMPLE_RATE = 44100
+    private const val RECORD_AUDIO_CHANNELS = 1
+    private const val RECORD_AUDIO_BITRATE = 128 * 1000
+    // longest camera name kept in the name of a recorded file
+    private const val MAX_FILE_MODEL_LENGTH = 32
 
     // resolution that decoded after a fallback, per camera model (vid:pid), reused when it reconnects
     private val fallbackSizes = ConcurrentHashMap<String, Size>()
 
     private fun modelKey(device: UsbDevice) =
       String.format(Locale.US, "%04x:%04x", device.vendorId, device.productId)
+
+    /**
+     * Camera name for a file name: the product name the camera reports over USB, kept to letters,
+     * digits and '-', e.g. Logitech-Webcam-C930e, or its vid-pid when it reports none, e.g. 046d-0843
+     */
+    private fun fileModelName(device: UsbDevice?): String? {
+      device ?: return null
+      val name = device.productName.orEmpty()
+        .replace(Regex("[^A-Za-z0-9]+"), "-")
+        .trim('-')
+        .take(MAX_FILE_MODEL_LENGTH)
+        .trimEnd('-')
+      return name.ifEmpty { String.format(Locale.US, "%04x-%04x", device.vendorId, device.productId) }
+    }
+
+    /**
+     * A new file in [folder] named after the time, the slot and the camera,
+     * e.g. 20261210_153000_cam1_Logitech-Webcam-C930e.mp4, see [fileModelName]
+     */
+    private fun newRecordFile(folder: File, index: Int, device: UsbDevice?): File {
+      val name = listOfNotNull(
+        SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()),
+        "cam${index + 1}",
+        fileModelName(device)
+      ).joinToString("_")
+      var file = File(folder, "$name.mp4")
+      var copy = 1
+      while (file.exists()) file = File(folder, "${name}_${copy++}.mp4")
+      return file
+    }
   }
 
   var listener: Listener? = null
@@ -117,12 +184,16 @@ class MultiCameraUvcSource : VideoSource() {
       notifyChanged()
     }
 
+  var recordListener: RecordListener? = null
+
   private val mainHandler = Handler(Looper.getMainLooper())
   private val slots = List(CAMERA_COUNT) { Slot(it) }
   private var selectedIndex = -1
   private var running = false
   private var streamSurface: Surface? = null
   private val mixer = UvcStreamMixer(CAMERA_COUNT)
+  // folder of the running recording, null when not recording
+  private var recordFolder: File? = null
 
   // USB permission is requested for one device at a time
   private var selectThread: HandlerThread? = null
@@ -156,6 +227,8 @@ class MultiCameraUvcSource : VideoSource() {
   }
 
   override fun stop() {
+    // the files are completed by the cameras as they close
+    stopRecording()
     running = false
     mainHandler.removeCallbacksAndMessages(null)
     statsHandler?.removeCallbacksAndMessages(null)
@@ -208,8 +281,58 @@ class MultiCameraUvcSource : VideoSource() {
   /** Cameras plugged in, open or not. */
   fun getDeviceCount() = slots.count { it.device != null }
 
+  /**
+   * Records every camera that shows a picture into its own file in [folder], see [newRecordFile],
+   * with the sound of the phone microphone, or without sound when the microphone cannot be used.
+   * A camera that shows a picture later, e.g. plugged in while recording, gets its own file too.
+   * Unplugging a camera completes its file, and the recording ends once no camera is left recording.
+   * The outcome is reported to [recordListener] as a [RecordEvent].
+   */
+  fun startRecording(folder: File) {
+    if (recordFolder != null) return
+    val event = when {
+      getDeviceCount() == 0 -> RecordEvent.NO_CAMERA
+      slots.none { it.state() == CameraState.LIVE } -> RecordEvent.NO_PICTURE
+      else -> RecordEvent.STARTED
+    }
+    if (event == RecordEvent.STARTED) {
+      folder.mkdirs()
+      recordFolder = folder
+      // a camera whose file failed before gets another try
+      slots.forEach { it.recordFailed = false }
+    }
+    recordListener?.onRecordEvent(event)
+    // starts the file of every camera
+    if (event == RecordEvent.STARTED) notifyChanged()
+  }
+
+  /** Ends the recording, every camera completes its file. */
+  fun stopRecording() = endRecording(RecordEvent.STOPPED)
+
+  private fun endRecording(event: RecordEvent) {
+    if (recordFolder == null) return
+    recordFolder = null
+    slots.forEach { it.stopRecording() }
+    recordListener?.onRecordEvent(event)
+    notifyChanged()
+  }
+
+  fun isRecording() = recordFolder != null
+
   private fun notifyChanged() {
+    startPendingRecordings()
     listener?.onCamerasChanged(getCameras(), selectedIndex, getDeviceCount())
+  }
+
+  /** While recording, starts the file of every camera that shows a picture and has none. */
+  private fun startPendingRecordings() {
+    val folder = recordFolder ?: return
+    slots.filter { it.canRecord() }.forEach { it.startRecording(folder) }
+  }
+
+  /** Ends the recording once no camera is recording. */
+  private fun endRecordingIfIdle() {
+    if (slots.none { it.recording != null }) endRecording(RecordEvent.NO_CAMERA_LEFT)
   }
 
   private fun selectFirstOpened() {
@@ -309,6 +432,10 @@ class MultiCameraUvcSource : VideoSource() {
     private var previewSurface: Surface? = null
     // the camera draws into its mixer input
     private var inputAttached = false
+    // the file being recorded, null when not recording
+    var recording: Recording? = null
+    // the file could not be recorded: not tried again until the next recording or camera open
+    var recordFailed = false
 
     // Picture watch, restarted with every startPreview. Counters read for an older generation
     // are dropped, since the native counters restart at 0 with each preview.
@@ -331,17 +458,28 @@ class MultiCameraUvcSource : VideoSource() {
 
     fun createHelper() {
       if (helper == null) {
-        helper = CameraHelper().also { it.setStateCallback(this) }
+        helper = CameraHelper().also {
+          it.setStateCallback(this)
+          // the recorded file gets the sound of the phone microphone
+          it.videoCaptureConfig = it.videoCaptureConfig
+            .setAudioCaptureEnable(true)
+            .setAudioSampleRate(RECORD_AUDIO_SAMPLE_RATE)
+            .setAudioChannelCount(RECORD_AUDIO_CHANNELS)
+            .setAudioBitRate(RECORD_AUDIO_BITRATE)
+        }
       }
     }
 
     fun releaseHelper() {
       detachInput()
       previewSurface?.let { helper?.removeSurface(it) }
+      // a file being recorded is completed while the camera closes, and still reported
       helper?.release()
       helper = null
       device = null
       opened = false
+      recording = null
+      recordFailed = false
       noBandwidth = false
       resetPictureWatch()
       fallbackSize = null
@@ -363,8 +501,54 @@ class MultiCameraUvcSource : VideoSource() {
       height = previewSize?.height ?: 0,
       receivesFrames = lastReceived > 0,
       tryingWidth = fallbackSize?.width ?: 0,
-      tryingHeight = fallbackSize?.height ?: 0
+      tryingHeight = fallbackSize?.height ?: 0,
+      recording = recording != null
     )
+
+    fun canRecord() = helper != null && recording == null && !recordFailed && state() == CameraState.LIVE
+
+    fun startRecording(folder: File) {
+      val camera = helper ?: return
+      val record = Recording(newRecordFile(folder, index, device))
+      recording = record
+      camera.startRecording(VideoCapture.OutputFileOptions.Builder(record.file).build(), record)
+    }
+
+    fun stopRecording() {
+      if (recording != null) helper?.stopRecording()
+    }
+
+    /** One file of this camera. */
+    inner class Recording(val file: File) : VideoCapture.OnVideoCaptureCallback {
+
+      override fun onStart() = onMain {
+        // stopped before the camera started recording: that stop request was missed
+        if (recordFolder == null || recording !== this) helper?.stopRecording()
+      }
+
+      override fun onVideoSaved(outputFileResults: VideoCapture.OutputFileResults) = onMain {
+        onEnded(failed = false)
+        recordListener?.onVideoSaved(index, file.absolutePath)
+      }
+
+      override fun onError(videoCaptureError: Int, message: String, cause: Throwable?) = onMain {
+        onEnded(failed = true)
+        recordListener?.onRecordError(index, message)
+      }
+
+      /** Most callbacks arrive on the main thread, but not all of them */
+      private fun onMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
+      }
+
+      private fun onEnded(failed: Boolean) {
+        if (recording !== this) return
+        recording = null
+        if (failed) recordFailed = true
+        notifyChanged()
+        endRecordingIfIdle()
+      }
+    }
 
     fun setPreviewSurface(surface: Surface?) {
       if (surface == previewSurface) return
@@ -492,6 +676,7 @@ class MultiCameraUvcSource : VideoSource() {
       if (device != this.device) return
       supportedSizes = camera.supportedSizeList
       noBandwidth = false
+      recordFailed = false
       fallbacks = 0
       fallbackSize = null
       camera.startPreview()
@@ -508,6 +693,8 @@ class MultiCameraUvcSource : VideoSource() {
       if (device != this.device && !opened) return
       detachInput()
       opened = false
+      // closing the camera completes its file, which its callback still reports
+      recording = null
       if (selectedIndex == index) selectFirstOpened()
       previewSurface?.let { helper?.removeSurface(it) }
       noBandwidth = false
@@ -515,6 +702,7 @@ class MultiCameraUvcSource : VideoSource() {
       fallbackSize = null
       previewSize = null
       notifyChanged()
+      endRecordingIfIdle()
       if (slots.any { it.noBandwidth }) {
         mainHandler.postDelayed({ retryNoBandwidthCameras() }, BANDWIDTH_RETRY_DELAY_MS)
       }
