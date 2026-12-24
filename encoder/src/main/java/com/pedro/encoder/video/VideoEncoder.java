@@ -248,6 +248,7 @@ public class VideoEncoder extends BaseEncoder implements GetCameraData {
   @RequiresApi(api = Build.VERSION_CODES.KITKAT)
   public void setVideoBitrateOnFly(int bitrate) {
     if (isRunning()) {
+      if (bitrate <= 0 || this.bitRate == bitrate) return;
       this.bitRate = bitrate;
       Bundle bundle = new Bundle();
       bundle.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate);

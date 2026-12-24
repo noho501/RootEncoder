@@ -16,8 +16,13 @@
 
 package com.pedro.library.util;
 
+import com.pedro.common.TimeUtils;
+
 /**
  * Created by pedro on 11/07/19.
+ *
+ * Adaptive bitrate controller with safe minBitrate floor, full-window congestion accumulation,
+ * oldBitrate-based step scaling, cooldown, hysteresis, and duplicate-update suppression.
  */
 public class BitrateAdapter {
 
@@ -25,79 +30,153 @@ public class BitrateAdapter {
     void onBitrateAdapted(int bitrate);
   }
 
+  interface Clock {
+    long nowMs();
+  }
+
+  private static final int ABSOLUTE_MIN_BITRATE_BPS = 500_000;
+  private static final int MAX_DEFAULT_MIN_BITRATE_BPS = 1_500_000;
+  private static final int MIN_CHANGE_DELTA_BPS = 150_000;
+  private static final int WINDOW_SAMPLES = 5;
+  private static final int CONGESTION_SAMPLES_TO_DROP = 2;
+  private static final int CLEAN_WINDOWS_TO_RECOVER = 2;
+  private static final long DROP_COOLDOWN_MS = 5_000L;
+  private static final long RECOVER_COOLDOWN_MS = 10_000L;
+
   private int maxBitrate;
+  private int minBitrate = ABSOLUTE_MIN_BITRATE_BPS;
   private int oldBitrate;
-  private int averageBitrate;
+  private long bitrateSum;
+  private int validSamples;
   private int cont;
+  private int congestionCount;
+  private int cleanWindows;
+  private long lastChangeAtMs;
   private final Listener listener;
-  private float decreaseRange = 0.8f; //20%
-  private float increaseRange = 1.2f; //20%
+  private final Clock clock;
+  private float decreaseRange = 0.8f;  // -20% based on oldBitrate
+  private float increaseRange = 1.12f; // +12% based on oldBitrate
 
   public BitrateAdapter(Listener listener) {
+    this(listener, TimeUtils::getCurrentTimeMillis);
+  }
+
+  BitrateAdapter(Listener listener, Clock clock) {
     this.listener = listener;
+    this.clock = clock;
     reset();
   }
 
-  public void setMaxBitrate(int bitrate) {
-    this.maxBitrate = bitrate;
-    this.oldBitrate = bitrate;
+  public synchronized void setMaxBitrate(int bitrate) {
+    int safeMax = Math.max(bitrate, ABSOLUTE_MIN_BITRATE_BPS);
+    int quarterMax = Math.round(safeMax * 0.25f);
+    this.maxBitrate = safeMax;
+    this.minBitrate = Math.min(
+        safeMax,
+        Math.max(ABSOLUTE_MIN_BITRATE_BPS, Math.min(MAX_DEFAULT_MIN_BITRATE_BPS, quarterMax))
+    );
+    this.oldBitrate = safeMax;
+    this.cleanWindows = 0;
+    this.lastChangeAtMs = clock.nowMs();
     reset();
   }
 
-  public void adaptBitrate(long actualBitrate) {
-    averageBitrate += actualBitrate;
-    averageBitrate /= 2;
-    cont++;
-    if (cont >= 5) {
-      if (listener != null && maxBitrate != 0) {
-        listener.onBitrateAdapted(getBitrateAdapted(averageBitrate));
-        reset();
-      }
+  public synchronized void setMinBitrate(int bitrate) {
+    int safeMin = Math.max(bitrate, ABSOLUTE_MIN_BITRATE_BPS);
+    this.minBitrate = (maxBitrate > 0) ? Math.min(safeMin, maxBitrate) : safeMin;
+    if (oldBitrate > 0 && oldBitrate < this.minBitrate) {
+      oldBitrate = this.minBitrate;
     }
+  }
+
+  public synchronized int getMinBitrate() {
+    return minBitrate;
+  }
+
+  public synchronized int getCurrentBitrate() {
+    return oldBitrate;
+  }
+
+  public synchronized void adaptBitrate(long actualBitrate) {
+    boolean inferredCongestion = oldBitrate > 0
+        && actualBitrate > 0
+        && actualBitrate < (long) (oldBitrate * 0.70f);
+    adaptBitrate(actualBitrate, inferredCongestion);
   }
 
   /**
-   * Adapt bitrate on fly based on queue state.
+   * Adapt bitrate on fly based on queue state across the entire sampling window.
    */
-  public void adaptBitrate(long actualBitrate, boolean hasCongestion) {
-    averageBitrate += actualBitrate;
-    averageBitrate /= 2;
+  public synchronized void adaptBitrate(long actualBitrate, boolean hasCongestion) {
+    if (maxBitrate <= 0 || listener == null) return;
+
+    if (actualBitrate > 0) {
+      bitrateSum += actualBitrate;
+      validSamples++;
+    }
+    if (hasCongestion) {
+      congestionCount++;
+    }
+
     cont++;
-    if (cont >= 5) {
-      if (listener != null && maxBitrate != 0) {
-        listener.onBitrateAdapted(getBitrateAdapted(averageBitrate, hasCongestion));
-        reset();
+    if (cont >= WINDOW_SAMPLES) {
+      int avgBitrate = (validSamples > 0) ? (int) (bitrateSum / validSamples) : 0;
+      int newBitrate = computeNextBitrate(avgBitrate, congestionCount, validSamples);
+      reset();
+      if (newBitrate > 0 && newBitrate != oldBitrate) {
+        oldBitrate = newBitrate;
+        lastChangeAtMs = clock.nowMs();
+        listener.onBitrateAdapted(oldBitrate);
       }
     }
   }
 
-  private int getBitrateAdapted(int bitrate) {
-    if (bitrate >= maxBitrate) { //You have high speed and max bitrate. Keep max speed
-      oldBitrate = maxBitrate;
-    } else if (bitrate <= oldBitrate * 0.9f) { //You have low speed and bitrate too high. Reduce bitrate by 10%.
-      oldBitrate = (int) (bitrate * decreaseRange);
-    } else { //You have high speed and bitrate too low. Increase bitrate by 10%.
-      oldBitrate = (int) (bitrate * increaseRange);
-      if (oldBitrate > maxBitrate) oldBitrate = maxBitrate;
+  private int computeNextBitrate(int avgBitrate, int windowCongestionCount, int windowValidSamples) {
+    long now = clock.nowMs();
+    long elapsed = now - lastChangeAtMs;
+
+    if (windowCongestionCount >= CONGESTION_SAMPLES_TO_DROP) {
+      cleanWindows = 0;
+      if (elapsed < DROP_COOLDOWN_MS) return oldBitrate;
+
+      int target = Math.max(minBitrate, Math.round(oldBitrate * decreaseRange));
+      return filterSignificantChange(target);
     }
+
+    if (windowValidSamples == 0 || avgBitrate <= 0) {
+      cleanWindows = 0;
+      return oldBitrate;
+    }
+
+    if (windowCongestionCount == 0 && oldBitrate < maxBitrate) {
+      cleanWindows++;
+      if (cleanWindows >= CLEAN_WINDOWS_TO_RECOVER && elapsed >= RECOVER_COOLDOWN_MS) {
+        cleanWindows = 0;
+        int target = Math.min(maxBitrate, Math.round(oldBitrate * increaseRange));
+        return filterSignificantChange(target);
+      }
+    } else {
+      cleanWindows = 0;
+    }
+
     return oldBitrate;
   }
 
-  private int getBitrateAdapted(int bitrate, boolean hasCongestion) {
-    if (bitrate >= maxBitrate) { //You have high speed and max bitrate. Keep max speed
-      oldBitrate = maxBitrate;
-    } else if (hasCongestion) { //You have low speed and bitrate too high. Reduce bitrate by 10%.
-      oldBitrate = (int) (bitrate * decreaseRange);
-    } else { //You have high speed and bitrate too low. Increase bitrate by 10%.
-      oldBitrate = (int) (bitrate * increaseRange);
-      if (oldBitrate > maxBitrate) oldBitrate = maxBitrate;
+  private int filterSignificantChange(int proposed) {
+    int clamped = Math.max(minBitrate, Math.min(maxBitrate, proposed));
+    if (Math.abs(clamped - oldBitrate) < MIN_CHANGE_DELTA_BPS
+        && clamped != minBitrate
+        && clamped != maxBitrate) {
+      return oldBitrate;
     }
-    return oldBitrate;
+    return clamped;
   }
 
-  public void reset() {
-    averageBitrate = 0;
+  public synchronized void reset() {
+    bitrateSum = 0;
+    validSamples = 0;
     cont = 0;
+    congestionCount = 0;
   }
 
   public float getDecreaseRange() {
@@ -122,7 +201,7 @@ public class BitrateAdapter {
   /**
    * @param increaseRange in percent. How many bitrate will be increment based on oldBitrate.
    * valid values:
-   * 0 to 100
+   * 0 to 100 not included
    */
   public void setIncreaseRange(float increaseRange) {
     if (increaseRange > 0f && increaseRange < 100f) {
