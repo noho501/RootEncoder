@@ -67,6 +67,10 @@ import javax.net.ssl.TrustManager
  */
 class RtmpClient(private val connectChecker: ConnectChecker) {
 
+  companion object {
+    private const val STABLE_CONNECTION_RESET_MS = 30_000L
+  }
+
   private val TAG = "RtmpClient"
 
   private val validSchemes = arrayOf("rtmp", "rtmps", "rtmpt", "rtmpts")
@@ -77,6 +81,7 @@ class RtmpClient(private val connectChecker: ConnectChecker) {
   private var scopePing = CoroutineScope(Dispatchers.IO)
   private var job: Job? = null
   private var jobRetry: Job? = null
+  private var jobStableReset: Job? = null
   private var commandsManager: CommandsManager = CommandsManagerAmf0()
   private val rtmpSender = RtmpSender(connectChecker, commandsManager)
 
@@ -90,7 +95,10 @@ class RtmpClient(private val connectChecker: ConnectChecker) {
   private var tunneled = false
 
   private var doingRetry = false
+  @Volatile
+  private var isReconnecting = false
   private var numRetry = 0
+  @Volatile
   private var reTries = 0
   private var checkServerAlive = false
   private var publishPermitted = false
@@ -206,7 +214,7 @@ class RtmpClient(private val connectChecker: ConnectChecker) {
 
   fun shouldRetry(reason: String): Boolean {
     val validReason = doingRetry && !reason.contains("Endpoint malformed")
-    return validReason && reTries > 0
+    return validReason && (isReconnecting || reTries > 0)
   }
 
   fun setAudioInfo(sampleRate: Int, isStereo: Boolean) {
@@ -332,7 +340,9 @@ class RtmpClient(private val connectChecker: ConnectChecker) {
       }.exceptionOrNull()
       if (error != null && ConnectionFailed.parse(error.validMessage()) != ConnectionFailed.TIMEOUT) {
         scope.cancel()
-        if (shouldFailOnRead) connectChecker.onConnectionFailed(error.validMessage())
+        if (shouldFailOnRead) {
+          onMainThread { connectChecker.onConnectionFailed(error.validMessage()) }
+        }
       }
     }
   }
@@ -517,6 +527,13 @@ class RtmpClient(private val connectChecker: ConnectChecker) {
                   rtmpSender.socket = socket
                   rtmpSender.start()
                   publishPermitted = true
+                  jobStableReset?.cancel()
+                  jobStableReset = scope.launch {
+                    delay(STABLE_CONNECTION_RESET_MS)
+                    if (isActive && isStreaming && publishPermitted) {
+                      reTries = numRetry
+                    }
+                  }
                 }
                 "NetConnection.Connect.Rejected", "NetStream.Publish.BadName", "NetConnection.Connect.Closed", "NetStream.Publish.Failed" -> {
                   onMainThread {
@@ -552,14 +569,21 @@ class RtmpClient(private val connectChecker: ConnectChecker) {
     commandsManager.reset()
   }
 
+  @Synchronized
   @JvmOverloads
   fun reConnect(delay: Long, backupUrl: String? = null) {
+    if (isReconnecting && jobRetry?.isActive == true) return
+    isReconnecting = true
+    reTries--
     jobRetry = scopeRetry.launch {
-      reTries--
-      disconnect(false)
-      delay(delay)
-      val reconnectUrl = backupUrl ?: url
-      connect(reconnectUrl, true)
+      try {
+        disconnect(false)
+        delay(delay)
+        val reconnectUrl = backupUrl ?: url
+        connect(reconnectUrl, true)
+      } finally {
+        isReconnecting = false
+      }
     }
   }
 
@@ -570,6 +594,8 @@ class RtmpClient(private val connectChecker: ConnectChecker) {
   }
 
   private suspend fun disconnect(clear: Boolean) {
+    jobStableReset?.cancel()
+    jobStableReset = null
     if (isStreaming) rtmpSender.stop(clear)
     runCatching {
       withTimeoutOrNull(100) {
@@ -580,6 +606,7 @@ class RtmpClient(private val connectChecker: ConnectChecker) {
     if (clear) {
       reTries = numRetry
       doingRetry = false
+      isReconnecting = false
       isStreaming = false
       onMainThread {
         connectChecker.onDisconnect()

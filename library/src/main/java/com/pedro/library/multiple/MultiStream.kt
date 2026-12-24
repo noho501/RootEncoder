@@ -38,6 +38,7 @@ import com.pedro.rtsp.rtsp.RtspClient
 import com.pedro.srt.srt.SrtClient
 import com.pedro.udp.UdpClient
 import java.nio.ByteBuffer
+import java.util.Collections
 
 /**
  * Created by pedro on 17/7/24.
@@ -93,6 +94,10 @@ class MultiStream(
     private val rtspStreamClients = ArrayList<RtspStreamClient>()
     private val srtStreamClients = ArrayList<SrtStreamClient>()
     private val udpStreamClients = ArrayList<UdpStreamClient>()
+    private val activeRtmpIndices = Collections.synchronizedSet(mutableSetOf<Int>())
+    private val activeRtspIndices = Collections.synchronizedSet(mutableSetOf<Int>())
+    private val activeSrtIndices = Collections.synchronizedSet(mutableSetOf<Int>())
+    private val activeUdpIndices = Collections.synchronizedSet(mutableSetOf<Int>())
 
     constructor(
         context: Context,
@@ -157,32 +162,15 @@ class MultiStream(
     }
 
     fun startStream(type: MultiType, index: Int, endPoint: String) {
-        var shouldStarEncoder = true
-        for (rtmpClient in rtmpClients) {
-            if (rtmpClient.isStreaming) {
-                shouldStarEncoder = false
-                break
-            }
+        val shouldStartEncoder = activeRtmpIndices.isEmpty() && activeRtspIndices.isEmpty() &&
+            activeSrtIndices.isEmpty() && activeUdpIndices.isEmpty()
+        when (type) {
+            MultiType.RTMP -> activeRtmpIndices.add(index)
+            MultiType.RTSP -> activeRtspIndices.add(index)
+            MultiType.SRT -> activeSrtIndices.add(index)
+            MultiType.UDP -> activeUdpIndices.add(index)
         }
-        for (rtspClient in rtspClients) {
-            if (rtspClient.isStreaming) {
-                shouldStarEncoder = false
-                break
-            }
-        }
-        for (srtClient in srtClients) {
-            if (srtClient.isStreaming) {
-                shouldStarEncoder = false
-                break
-            }
-        }
-        for (udpClient in udpClients) {
-            if (udpClient.isStreaming) {
-                shouldStarEncoder = false
-                break
-            }
-        }
-        if (shouldStarEncoder && !isStreaming) super.startStream("")
+        if (shouldStartEncoder && !isStreaming) super.startStream("")
         when (type) {
             MultiType.RTMP -> {
                 val resolution = super.getVideoResolution()
@@ -201,40 +189,33 @@ class MultiStream(
 
     fun stopStream(type: MultiType, index: Int) {
         when (type) {
-            MultiType.RTMP -> rtmpClients[index].disconnect()
-            MultiType.RTSP -> rtspClients[index].disconnect()
-            MultiType.SRT -> srtClients[index].disconnect()
-            MultiType.UDP -> udpClients[index].disconnect()
-        }
-        var shouldStopEncoder = true
-        for (rtmpClient in rtmpClients) {
-            if (rtmpClient.isStreaming) {
-                shouldStopEncoder = false
-                break
+            MultiType.RTMP -> {
+                activeRtmpIndices.remove(index)
+                rtmpClients[index].disconnect()
+            }
+            MultiType.RTSP -> {
+                activeRtspIndices.remove(index)
+                rtspClients[index].disconnect()
+            }
+            MultiType.SRT -> {
+                activeSrtIndices.remove(index)
+                srtClients[index].disconnect()
+            }
+            MultiType.UDP -> {
+                activeUdpIndices.remove(index)
+                udpClients[index].disconnect()
             }
         }
-        for (rtspClient in rtspClients) {
-            if (rtspClient.isStreaming) {
-                shouldStopEncoder = false
-                break
-            }
-        }
-        for (srtClient in srtClients) {
-            if (srtClient.isStreaming) {
-                shouldStopEncoder = false
-                break
-            }
-        }
-        for (udpClient in udpClients) {
-            if (udpClient.isStreaming) {
-                shouldStopEncoder = false
-                break
-            }
-        }
+        val shouldStopEncoder = activeRtmpIndices.isEmpty() && activeRtspIndices.isEmpty() &&
+            activeSrtIndices.isEmpty() && activeUdpIndices.isEmpty()
         if (shouldStopEncoder && isStreaming) super.stopStream()
     }
 
     override fun stopStreamImp() {
+        activeRtmpIndices.clear()
+        activeRtspIndices.clear()
+        activeSrtIndices.clear()
+        activeUdpIndices.clear()
     }
 
     override fun onAudioInfoImp(sampleRate: Int, isStereo: Boolean) {
